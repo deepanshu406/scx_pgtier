@@ -23,6 +23,10 @@
 #include <assert.h>
 #include <libgen.h>
 #include <time.h>
+#include <errno.h>
+#include <sched.h>
+#include <dirent.h>
+#include <sys/types.h>
 #include <bpf/bpf.h>
 #include <libpq-fe.h>
 #include <scx/common.h>
@@ -80,6 +84,141 @@ static bool verbose;
 static volatile int exit_req;
 static const char *conninfo;
 static PGconn *conn;
+
+/*
+ * Autovacuum workers are forked by the postmaster and never load pgtier, so
+ * nothing puts them under the scheduler. Every round we look at the
+ * postmaster's children and switch each new "autovacuum worker" to SCHED_EXT.
+ * They stay in the "main" cgroup, which the scheduler treats as background.
+ */
+#ifndef SCHED_EXT
+#define SCHED_EXT	7
+#endif
+#define MAX_CHILD	8192
+#define MAX_AV		64
+#define CK_TITLE	"postgres: checkpointer"
+#define AV_TITLE	"postgres: autovacuum worker"
+
+static pid_t pm_pid;			/* postmaster, 0 = not known */
+static pid_t av_prev[MAX_AV];		/* workers handled in the previous round */
+static int av_nprev;
+static unsigned long av_set, av_fail;
+
+/* Process title of a PID, as Postgres sets it (start of /proc/PID/cmdline). */
+static int read_title(pid_t pid, char *buf, size_t size)
+{
+	char path[64];
+	size_t n;
+	FILE *f;
+
+	snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+	f = fopen(path, "r");
+	if (!f)
+		return -1;
+	n = fread(buf, 1, size - 1, f);
+	fclose(f);
+	buf[n] = '\0';
+	return 0;
+}
+
+/* The postmaster is the parent of the "postgres: checkpointer" process. */
+static pid_t find_postmaster(void)
+{
+	struct dirent *e;
+	pid_t found = 0;
+	DIR *d = opendir("/proc");
+
+	if (!d)
+		return 0;
+	while (!found && (e = readdir(d))) {
+		char buf[64], path[64];
+		pid_t pid = atoi(e->d_name);
+		int ppid;
+		FILE *f;
+
+		if (pid <= 0 || read_title(pid, buf, sizeof(buf)) < 0 ||
+		    strncmp(buf, CK_TITLE, sizeof(CK_TITLE) - 1))
+			continue;
+		snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+		f = fopen(path, "r");
+		if (!f)
+			continue;
+		if (fscanf(f, "%*d (%*[^)]) %*c %d", &ppid) == 1)
+			found = ppid;
+		fclose(f);
+	}
+	closedir(d);
+	return found;
+}
+
+/* PIDs of the postmaster's children; -1 if the kernel has no such file. */
+static int pm_children(pid_t pm, pid_t *out, int max)
+{
+	char path[96];
+	int n = 0, pid;
+	FILE *f;
+
+	snprintf(path, sizeof(path), "/proc/%d/task/%d/children", pm, pm);
+	f = fopen(path, "r");
+	if (!f)
+		return -1;
+	while (n < max && fscanf(f, "%d", &pid) == 1)
+		out[n++] = pid;
+	fclose(f);
+	return n;
+}
+
+static void autovac_poll(void)
+{
+	static pid_t kids[MAX_CHILD];
+	static time_t last_find;
+	static bool warned;
+	struct sched_param param = { 0 };
+	pid_t cur[MAX_AV];
+	int ncur = 0, n, i, j;
+
+	if (pm_pid <= 0 || kill(pm_pid, 0) != 0) {
+		time_t now = time(NULL);
+
+		if (now == last_find)
+			return;
+		last_find = now;
+		pm_pid = find_postmaster();
+		av_nprev = 0;
+		if (pm_pid <= 0)
+			return;
+	}
+
+	n = pm_children(pm_pid, kids, MAX_CHILD);
+	if (n < 0) {
+		if (!warned)
+			fprintf(stderr, "autovacuum: cannot read the postmaster's "
+				"children; autovacuum workers are not moved\n");
+		warned = true;
+		return;
+	}
+
+	for (i = 0; i < n && ncur < MAX_AV; i++) {
+		char buf[64];
+		bool seen = false;
+
+		if (read_title(kids[i], buf, sizeof(buf)) < 0 ||
+		    strncmp(buf, AV_TITLE, sizeof(AV_TITLE) - 1))
+			continue;
+		cur[ncur++] = kids[i];
+		for (j = 0; j < av_nprev; j++)
+			if (av_prev[j] == kids[i])
+				seen = true;
+		if (seen)
+			continue;
+		if (sched_setscheduler(kids[i], SCHED_EXT, &param) == 0)
+			av_set++;
+		else if (errno != ESRCH)	/* ESRCH: the worker already ended */
+			av_fail++;
+	}
+	memcpy(av_prev, cur, ncur * sizeof(pid_t));
+	av_nprev = ncur;
+}
 
 static int libbpf_print_fn(enum libbpf_print_level level, const char *format, va_list args)
 {
@@ -201,7 +340,7 @@ static void boost_poll(struct scx_pgtier *skel)
 		if (conn)
 			PQfinish(conn);
 		conn = PQconnectdb(conninfo);
-		if (PQstatus(conn) != CONNECTION_OK) {
+			if (PQstatus(conn) != CONNECTION_OK) {
 			if (!warned)
 				fprintf(stderr, "boost: cannot connect to PostgreSQL, "
 					"running without boost: %s", PQerrorMessage(conn));
@@ -302,6 +441,7 @@ restart:
 	round = 0;
 	while (!exit_req && !UEI_EXITED(skel, uei)) {
 		boost_poll(skel);
+		autovac_poll();
 
 		if (round++ % PRINT_EVERY == 0) {
 			__u64 s[NR_STATS];
@@ -317,6 +457,7 @@ restart:
 			       s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15], s[16],
 			       s[17]);
 			print_slots(skel);
+			fprintf(stderr, "autovacuum: workers set=%lu failed=%lu\n", av_set, av_fail);
 			fflush(stdout);
 		}
 		usleep(POLL_US);
