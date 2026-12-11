@@ -87,6 +87,18 @@ starts for the holder (2 s and 0.3 s), so compare each row only within itself. S
   Spinlocks and LWLocks are not covered (aging only). A holder is boosted only once someone waits for it,
   so it can lose some progress before that. The boost needs a database connection (`-d`).
 
+### Autovacuum workers
+
+Autovacuum workers are forked by the postmaster and do not load pgtier, so by
+default they stay in the normal class, which outranks every sched_ext task. With
+`autovacuum_vacuum_cost_delay = 0` this made maximum latency reach 145-510 ms in
+5 of 5 mixed runs (stock: under 25 ms). The loader therefore switches each new
+autovacuum worker to SCHED_EXT; they stay in the `main` cgroup, which is treated
+as background. With this, maximum latency was 39-43 ms in 5 of 5 runs, with
+throughput and p99 unchanged. Not measured with the default cost delay on a
+warm VM, or on real hardware. The loader finds workers by their process title
+and needs `/proc/PID/task/PID/children`.
+
 How to reproduce these numbers: [docs/BENCHMARK.md](docs/BENCHMARK.md).
 
 ## Known limits

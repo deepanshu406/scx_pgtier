@@ -158,3 +158,5 @@ Run it as root in the VM, from the repository root: `tests/test_lock_holder.sh q
   investigated: the boosted holder runs at about 85% of a CPU.
 - **The lock test is one synthetic case.** One holder, one waiter, one hot row.
 - **One setup:** a VM with 8 vCPUs, one synthetic workload, one kernel, one PostgreSQL version.
+
+*All runs above had autovacuum switched off (`scripts/vm_setup.sh`).*
